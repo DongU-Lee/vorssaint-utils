@@ -46,6 +46,10 @@ final class MenuBarHiderController: NSObject {
     /// The always-visible apps the current restriction was built with.
     private var alwaysVisible = MenuBarAlwaysVisible.bundleIDs()
     private var defaultsObserver: NSObjectProtocol?
+    /// Apps launched while icons are hidden, let through until their icons
+    /// have been read (see `probe`).
+    private var arriving: Set<String> = []
+    private var launchObserver: NSObjectProtocol?
 
     override init() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -55,7 +59,17 @@ final class MenuBarHiderController: NSObject {
         statusItem.button?.action = #selector(clicked)
         statusItem.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
         updateIcon()
+        rememberIcons()
         collapse()
+        launchObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main) { [weak self] note in
+            guard let self, self.isCollapsed,
+                  let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                  let id = app.bundleIdentifier, id != self.ownBundleID, !self.alwaysVisible.contains(id) else { return }
+            self.arriving.insert(id)
+            self.collapse(revealing: self.revealedBundleID)
+            self.probe(app, attempt: 0)
+        }
         clockMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .leftMouseUp]) { [weak self] event in
             self?.handleClockEvent(event)
         }
@@ -77,6 +91,8 @@ final class MenuBarHiderController: NSObject {
         clockMonitor = nil
         if let defaultsObserver { NotificationCenter.default.removeObserver(defaultsObserver) }
         defaultsObserver = nil
+        if let launchObserver { NSWorkspace.shared.notificationCenter.removeObserver(launchObserver) }
+        launchObserver = nil
         assertion?.invalidate()
         assertion = nil
         NSStatusBar.system.removeStatusItem(statusItem)
@@ -93,7 +109,7 @@ final class MenuBarHiderController: NSObject {
         generation += 1
         let generation = self.generation
         revealedBundleID = bundleID
-        let allowed = [ownBundleID] + alwaysVisible + (bundleID.map { [$0] } ?? [])
+        let allowed = [ownBundleID] + alwaysVisible + arriving + (bundleID.map { [$0] } ?? [])
         NativeMenuBarVisibility.activate(allowing: allowed) { [weak self] newAssertion in
             guard let self, generation == self.generation else {
                 newAssertion?.invalidate()
@@ -106,6 +122,31 @@ final class MenuBarHiderController: NSObject {
             self.assertion = newAssertion
             self.updateIcon()
             done?()
+        }
+    }
+
+    /// macOS 27.2 also hides a hidden app's icons from Accessibility, so the
+    /// tray could no longer list them. Their apps are read while the whole bar
+    /// still shows and remembered; call only then.
+    private func rememberIcons() {
+        arriving = []
+        MenuBarExtra.remembered = [:]
+        MenuBarExtra.remembered = Dictionary(
+            MenuBarExtra.hiddenCandidates(excludingBundleIDs: [ownBundleID]).compactMap { $0.bundleID.map { ($0, 1) } },
+            uniquingKeysWith: +)
+    }
+
+    /// Reads a newly launched app's icons while it is let through, at 1, 3,
+    /// 7 and 15 s (icons can show up a while after launch), then hides it
+    /// like the rest. An app with no icon by then is hidden unread.
+    private func probe(_ app: NSRunningApplication, attempt: Int) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + Double(1 << attempt)) { [weak self] in
+            guard let self, let id = app.bundleIdentifier, self.arriving.contains(id) else { return }
+            let count = app.isTerminated ? 0 : MenuBarExtra.iconCount(of: app)
+            if count == 0, attempt < 3, !app.isTerminated { return self.probe(app, attempt: attempt + 1) }
+            if count > 0 { MenuBarExtra.remembered[id] = count }
+            self.arriving.remove(id)
+            if self.isCollapsed { self.collapse(revealing: self.revealedBundleID) }
         }
     }
 
@@ -211,7 +252,7 @@ final class MenuBarHiderController: NSObject {
                 self?.tray.spare(extra.pid); self?.open(extra, rightClick: true)
             },
             onShowAll: { [weak self] in close(); self?.expand() },
-            onHideOthers: { [weak self] in close(); self?.collapse() },
+            onHideOthers: { [weak self] in close(); self?.rememberIcons(); self?.collapse() },
             onRequestAccess: { close(); Permissions.shared.requestAccessibility() }),
                   under: buttonFrame)
     }
@@ -220,7 +261,7 @@ final class MenuBarHiderController: NSObject {
         guard NativeMenuBarVisibility.isAvailable else { return .unavailable }
         guard isCollapsed else { return .expanded }
         guard AXIsProcessTrusted() else { return .needsAccess }
-        return .collapsed(MenuBarExtra.hiddenCandidates(excludingBundleIDs: Set([ownBundleID] + alwaysVisible)))
+        return .collapsed(MenuBarExtra.hiddenCandidates(excludingBundleIDs: Set([ownBundleID] + alwaysVisible + arriving)))
     }
 
     /// Brings the picked app's icons back for a moment, clicks the one that
@@ -431,18 +472,36 @@ final class MenuBarExtra: NSObject {
         return CGRect(origin: origin, size: size)
     }
 
+    /// Icon counts by bundle id, read while each app's icons showed. A hidden
+    /// app's icons cannot be read on macOS 27.2, so these stand in for them.
+    /// Main thread only; kept by `MenuBarHiderController`.
+    static var remembered: [String: Int] = [:]
+
     /// Every hidden app's menu bar icon. macOS's own items, ours and the
-    /// always-visible apps' are left out: they are never hidden.
+    /// always-visible apps' are left out: they are never hidden. An app whose
+    /// icons cannot be read gets one tile per remembered icon; it is read
+    /// for real once revealed (see `refreshed`).
     static func hiddenCandidates(excludingBundleIDs excluded: Set<String>) -> [MenuBarExtra] {
-        apps(excludingBundleIDs: excluded).flatMap(extras(of:))
+        apps(excludingBundleIDs: excluded).flatMap { app in
+            let live = extras(of: app)
+            guard live.isEmpty, let count = app.bundleIdentifier.flatMap({ remembered[$0] }) else { return live }
+            let element = AXUIElementCreateApplication(app.processIdentifier)
+            AXUIElementSetMessagingTimeout(element, 0.1)
+            return (0..<count).map { MenuBarExtra(app: app, index: $0, count: count, element: element) }
+        }
     }
 
-    /// The apps with an icon in the menu bar now, by name: the ones the tray
-    /// can hide, and so the ones Settings offers to keep visible. Reading
-    /// the icons needs Accessibility; without it the list is empty.
+    /// The apps with an icon in the menu bar, shown or hidden, by name: the
+    /// ones the tray can hide, and so the ones Settings offers to keep
+    /// visible. Reading the icons needs Accessibility; without it the list
+    /// is empty.
     static func appsShowingIcons(excludingBundleIDs excluded: Set<String>) -> [NSRunningApplication] {
-        apps(excludingBundleIDs: excluded).filter { !extras(of: $0).isEmpty }
+        apps(excludingBundleIDs: excluded).filter {
+            remembered[$0.bundleIdentifier ?? ""] != nil || !extras(of: $0).isEmpty
+        }
     }
+
+    static func iconCount(of app: NSRunningApplication) -> Int { extras(of: app).count }
 
     private static func apps(excludingBundleIDs excluded: Set<String>) -> [NSRunningApplication] {
         NSWorkspace.shared.runningApplications
