@@ -151,7 +151,7 @@ enum ShortcutRecordingTap {
                     superEvent = .otherKey
                 }
                 switch superState.decide(superEvent) {
-                case .swallow, .soloTap(repeated: _), .soloHold(repeated: _): return nil
+                case .swallow, .soloTap(repeated: _), .soloHold(repeated: _), .press: return nil
                 case .addModifiers: heldModifiers = SuperKeyService.shared.modifiers
                 case .pass, .interceptAndRemap: break
                 }

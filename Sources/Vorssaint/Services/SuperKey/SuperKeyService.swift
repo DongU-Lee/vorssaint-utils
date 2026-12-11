@@ -129,6 +129,7 @@ final class SuperKeyService: ObservableObject {
         let sourceChanged = self.source != source
         stateLock.withLock {
             soloAction = action
+            state.actsOnPress = action == .inputSourceOnPress
             eventModifiers = modifiers
             eventSource = source
         }
@@ -676,6 +677,10 @@ final class SuperKeyService: ObservableObject {
         case .soloHold(repeated: let repeated):
             performSoloAction(longHold: true, repeated: repeated)
             return nil
+        case .press:
+            // Before this tap returns, like the tap's switch below.
+            Self.selectNextInputSource()
+            return nil
         case .interceptAndRemap:
             repairMappingIfStale()
             // A missing Caps Lock mapping may already have flipped the lock
@@ -800,7 +805,7 @@ final class SuperKeyService: ObservableObject {
         switch SuperKeySupport.soloEffect(action: action,
                                           longHold: longHold,
                                           repeated: repeated) {
-        case .none:
+        case .none, .inputSourceOnPress:
             return
         case .escape:
             runOnMainIfNeeded { _ = Self.postKey(CGKeyCode(kVK_Escape)) }

@@ -2862,6 +2862,14 @@ enum PointerInputFeatureTests {
         var unmappedKeyboardState = SuperKeySupport.State()
         suite.expect(unmappedKeyboardState.decide(.sourceKey) == .interceptAndRemap,
                "a raw source key is intercepted while that keyboard's mapping is repaired")
+        var pressState = SuperKeySupport.State()
+        pressState.actsOnPress = true
+        suite.expect(pressState.decide(.triggerDown(isRepeat: false, hasPrimaryModifiers: false, timestamp: 0)) == .press
+                && pressState.decide(.otherKey) == .pass
+                && pressState.decide(.triggerDown(isRepeat: true, hasPrimaryModifiers: false, timestamp: 1)) == .swallow
+                && pressState.decide(.triggerUp(timestamp: 900_000_000)) == .swallow
+                && pressState.decide(.triggerDown(isRepeat: false, hasPrimaryModifiers: true, timestamp: 2)) == .swallow,
+               "acting on press switches once per press and leaves keys typed while held unchanged")
 
         // MARK: Mouse app exceptions (issue #358)
 

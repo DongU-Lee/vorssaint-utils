@@ -58,6 +58,10 @@ enum SuperKeySource: String, CaseIterable, Identifiable {
 /// while it was held.
 enum SuperKeySoloAction: String, CaseIterable, Identifiable {
     case none, capsLock, inputSource, escape
+    /// Switches on the press itself rather than on the release, so a key
+    /// typed before the super key is let go already lands in the new source.
+    /// The key then does nothing else: no modifiers, no Caps Lock.
+    case inputSourceOnPress
 
     var id: String { rawValue }
 
@@ -297,6 +301,8 @@ enum SuperKeySupport {
             return repeated ? .none : .capsLock
         case .inputSource:
             return longHold ? .capsLock : .inputSource
+        case .inputSourceOnPress:
+            return .none   // already done on the press (`Decision.press`)
         }
     }
 
@@ -336,6 +342,8 @@ enum SuperKeySupport {
         case soloHold(repeated: Bool)
         /// A raw source key is kept out while its keyboard mapping is repaired.
         case interceptAndRemap
+        /// The key went down on its own and acts at once (`actsOnPress`).
+        case press
     }
 
     /// Holding the key is the whole feature, so the state tracks whether it is
@@ -347,8 +355,26 @@ enum SuperKeySupport {
         private(set) var isAlone = false
         private var triggerDownTimestamp: UInt64?
         private var didRepeat = false
+        /// The key acts when it goes down and is otherwise inert: keys typed
+        /// while it is still held pass unchanged, so fast typing that rolls
+        /// over it is not turned into shortcuts.
+        var actsOnPress = false
 
         mutating func decide(_ event: Event) -> Decision {
+            if actsOnPress {
+                switch event {
+                case .triggerDown(let isRepeat, let hasPrimaryModifiers, _):
+                    defer { isHeld = true }
+                    return isHeld || isRepeat || hasPrimaryModifiers ? .swallow : .press
+                case .triggerUp:
+                    reset()
+                    return .swallow
+                case .otherKey, .otherModifier:
+                    return .pass
+                case .sourceKey:
+                    return .interceptAndRemap
+                }
+            }
             switch event {
             case .triggerDown(let isRepeat, let hasPrimaryModifiers, let timestamp):
                 guard isHeld || !isRepeat else { return .swallow }

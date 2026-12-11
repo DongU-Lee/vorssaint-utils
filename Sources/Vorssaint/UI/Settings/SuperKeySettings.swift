@@ -73,6 +73,7 @@ struct SuperKeySettings: View {
                     Text(text.soloNothing).tag(SuperKeySoloAction.none)
                     Text(text.soloCapsLock).tag(SuperKeySoloAction.capsLock)
                     Text(text.soloInputSource).tag(SuperKeySoloAction.inputSource)
+                    Text(text.soloInputSourceOnPress).tag(SuperKeySoloAction.inputSourceOnPress)
                     Text(text.soloEscape).tag(SuperKeySoloAction.escape)
                 }
                 .labelsHidden()
